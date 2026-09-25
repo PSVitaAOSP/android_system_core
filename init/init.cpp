@@ -24,6 +24,7 @@
 #include <libgen.h>
 #include <paths.h>
 #include <signal.h>
+#include <sys/ucontext.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +42,7 @@
 #include <android-base/chrono_utils.h>
 #include <android-base/file.h>
 #include <android-base/logging.h>
+#include <android-base/stringprintf.h>
 #include <android-base/properties.h>
 #include <android-base/strings.h>
 #include <android-base/unique_fd.h>
@@ -968,17 +970,35 @@ static void InstallRebootSignalHandlers() {
     struct sigaction action;
     memset(&action, 0, sizeof(action));
     sigfillset(&action.sa_mask);
-    action.sa_handler = [](int signal) {
+    action.sa_sigaction = [](int signal, siginfo_t* info, void* context) {
         // These signal handlers are also caught for processes forked from init, however we do not
         // want them to trigger reboot, so we directly call _exit() for children processes here.
         if (getpid() != 1) {
             _exit(signal);
         }
 
+        // Say where init died before rebooting: nothing else records it this early.
+        LOG(ERROR) << "init: fatal signal " << signal << " code " << info->si_code << " addr "
+                   << info->si_addr;
+#if defined(__arm__)
+        const mcontext_t& mc = static_cast<ucontext_t*>(context)->uc_mcontext;
+        LOG(ERROR) << android::base::StringPrintf("init: pc %08lx lr %08lx sp %08lx",
+                                                  mc.arm_pc, mc.arm_lr, mc.arm_sp);
+        // Return addresses for symbolizing an abort().
+        const unsigned long* sp = reinterpret_cast<const unsigned long*>(mc.arm_sp);
+        for (int i = 0; i < 64; i += 8) {
+            LOG(ERROR) << android::base::StringPrintf(
+                "init: sp+%03x %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx", i * 4, sp[i],
+                sp[i + 1], sp[i + 2], sp[i + 3], sp[i + 4], sp[i + 5], sp[i + 6], sp[i + 7]);
+        }
+#else
+        (void)context;
+#endif
+
         // panic() reboots to bootloader
         panic();
     };
-    action.sa_flags = SA_RESTART;
+    action.sa_flags = SA_RESTART | SA_SIGINFO;
     sigaction(SIGABRT, &action, nullptr);
     sigaction(SIGBUS, &action, nullptr);
     sigaction(SIGFPE, &action, nullptr);
