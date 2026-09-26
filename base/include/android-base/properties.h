@@ -71,6 +71,15 @@ bool WaitForProperty(const std::string& key, const std::string& expected_value,
 bool WaitForPropertyCreation(const std::string& key, std::chrono::milliseconds relative_timeout =
                                                          std::chrono::milliseconds::max());
 
+// A multiplier for various timeouts on the system (ro.hw_timeout_multiplier, default 1).
+//
+// The intent is that products targeting software emulators that are orders of magnitude
+// slower than real hardware may set this to a large number. On real devices and
+// hardware-accelerated virtualized devices this should not be set.
+static inline int HwTimeoutMultiplier() {
+  return android::base::GetIntProperty("ro.hw_timeout_multiplier", 1);
+}
+
 } // namespace base
 } // namespace android
 
