@@ -19,6 +19,8 @@
 #include <fcntl.h>
 #include <linux/audit.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 
 #include <android-base/logging.h>
 #include <selinux/selinux.h>
@@ -30,15 +32,18 @@ void InitKernelLogging(char* argv[]) {
     // Make stdin/stdout/stderr all point to /dev/null.
     int fd = open("/sys/fs/selinux/null", O_RDWR);
     if (fd == -1) {
-        int saved_errno = errno;
-        android::base::InitLogging(argv, &android::base::KernelLogger);
-        errno = saved_errno;
-        PLOG(FATAL) << "Couldn't open /sys/fs/selinux/null";
+        fd = open("/dev/null", O_RDWR);
+        if (fd == -1) {
+            mknod("/dev/null", S_IFCHR | 0666, makedev(1, 3));
+            fd = open("/dev/null", O_RDWR);
+        }
     }
-    dup2(fd, 0);
-    dup2(fd, 1);
-    dup2(fd, 2);
-    if (fd > 2) close(fd);
+    if (fd != -1) {
+        dup2(fd, 0);
+        dup2(fd, 1);
+        dup2(fd, 2);
+        if (fd > 2) close(fd);
+    }
 
     android::base::InitLogging(argv, &android::base::KernelLogger);
 }

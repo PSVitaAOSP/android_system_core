@@ -874,8 +874,24 @@ static bool selinux_load_policy() {
                                             : selinux_load_monolithic_policy();
 }
 
+static bool selinux_kernel_supported() {
+    std::string filesystems;
+    if (!base::ReadFileToString("/proc/filesystems", &filesystems)) {
+        return false;
+    }
+    return filesystems.find("\tselinuxfs\n") != std::string::npos;
+}
+
 static void selinux_initialize(bool in_kernel_domain) {
     Timer t;
+
+    if (!selinux_kernel_supported()) {
+        LOG(INFO) << "SELinux not supported by kernel, skipping initialization";
+        if (in_kernel_domain) {
+            setenv("INIT_SELINUX_TOOK", "0", 1);
+        }
+        return;
+    }
 
     selinux_callback cb;
     cb.func_log = selinux_klog_callback;
@@ -1070,7 +1086,7 @@ int main(int argc, char** argv) {
 
         // We're in the kernel domain, so re-exec init to transition to the init domain now
         // that the SELinux policy has been loaded.
-        if (selinux_android_restorecon("/init", 0) == -1) {
+        if (selinux_kernel_supported() && selinux_android_restorecon("/init", 0) == -1) {
             PLOG(ERROR) << "restorecon failed";
             security_failure();
         }
@@ -1130,7 +1146,9 @@ int main(int argc, char** argv) {
 
     // Now set up SELinux for second stage.
     selinux_initialize(false);
-    selinux_restore_context();
+    if (selinux_kernel_supported()) {
+        selinux_restore_context();
+    }
 
     epoll_fd = epoll_create1(EPOLL_CLOEXEC);
     if (epoll_fd == -1) {
