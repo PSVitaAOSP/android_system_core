@@ -161,8 +161,10 @@ void ColdBoot::ForkSubProcesses() {
 }
 
 void ColdBoot::DoRestoreCon() {
-    selinux_android_restorecon("/sys", SELINUX_ANDROID_RESTORECON_RECURSE);
-    device_handler_.set_skip_restorecon(false);
+    if (security_getenforce() == 1) {
+        selinux_android_restorecon("/sys", SELINUX_ANDROID_RESTORECON_RECURSE);
+        device_handler_.set_skip_restorecon(false);
+    }
 }
 
 void ColdBoot::WaitForSubProcesses() {
