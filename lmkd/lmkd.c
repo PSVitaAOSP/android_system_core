@@ -48,10 +48,12 @@
 #define MEMPRESSURE_WATCH_MEDIUM_LEVEL "medium"
 #define MEMPRESSURE_WATCH_CRITICAL_LEVEL "critical"
 #define PSI_MEMORY_PATH "/proc/pressure/memory"
-#define PSI_MEDIUM_TRIGGER "some 70000 1000000"
-#define PSI_CRITICAL_TRIGGER "full 70000 1000000"
-#define PSI_MEDIUM_COOLDOWN_MS 250
-#define PSI_CRITICAL_COOLDOWN_MS 100
+#define PSI_MEDIUM_TRIGGER "some 200000 1000000"
+#define PSI_CRITICAL_TRIGGER "full 700000 1000000"
+#define PSI_MEDIUM_COOLDOWN_MS 500
+#define PSI_CRITICAL_COOLDOWN_MS 500
+#define PSI_MEDIUM_MAX_AVAIL_KB (120 * 1024)
+#define PSI_CRITICAL_MAX_AVAIL_KB (64 * 1024)
 #define ZONEINFO_PATH "/proc/zoneinfo"
 #define LINE_MAX 128
 
@@ -300,9 +302,11 @@ static void cmd_procprio(int pid, int uid, int oomadj) {
         soft_limit_mult = 64;
     }
 
-    snprintf(path, sizeof(path), "/dev/memcg/apps/uid_%d/pid_%d/memory.soft_limit_in_bytes", uid, pid);
-    snprintf(val, sizeof(val), "%d", soft_limit_mult * EIGHT_MEGA);
-    writefilestring(path, val);
+    if (!use_psi) {
+        snprintf(path, sizeof(path), "/dev/memcg/apps/uid_%d/pid_%d/memory.soft_limit_in_bytes", uid, pid);
+        snprintf(val, sizeof(val), "%d", soft_limit_mult * EIGHT_MEGA);
+        writefilestring(path, val);
+    }
 
     procp = pid_lookup(pid);
     if (!procp) {
@@ -685,7 +689,26 @@ static int64_t get_memory_usage(const char* path) {
     return mem_usage;
 }
 
-static void mp_event_common(bool is_critical) {
+static int64_t get_mem_available_kb(void) {
+    char buf[1024];
+    int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read_all(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return -1;
+    buf[n] = '\0';
+    const char *p = strstr(buf, "MemAvailable:");
+    if (!p)
+        return -1;
+    int64_t kb = -1;
+    if (sscanf(p, "MemAvailable: %" SCNd64 " kB", &kb) != 1)
+        return -1;
+    return kb;
+}
+
+static void mp_event_common(bool is_critical, uint32_t events) {
     int ret;
     unsigned long long evcount;
     int index = is_critical ? CRITICAL_INDEX : MEDIUM_INDEX;
@@ -693,12 +716,27 @@ static void mp_event_common(bool is_critical) {
     int64_t mem_pressure;
 
     if (use_psi) {
+        if (!(events & EPOLLPRI))
+            return;
         struct timespec now;
         long cooldown_ms = is_critical ? PSI_CRITICAL_COOLDOWN_MS : PSI_MEDIUM_COOLDOWN_MS;
         if (clock_gettime(CLOCK_MONOTONIC, &now) == 0 && last_psi_kill_ts.tv_sec != 0) {
             long long elapsed_ms = (long long)(now.tv_sec - last_psi_kill_ts.tv_sec) * 1000LL +
                                    (now.tv_nsec - last_psi_kill_ts.tv_nsec) / 1000000LL;
             if (elapsed_ms >= 0 && elapsed_ms < cooldown_ms) {
+                return;
+            }
+        }
+        int64_t avail_kb = get_mem_available_kb();
+        if (avail_kb >= 0) {
+            if (is_critical && avail_kb >= PSI_CRITICAL_MAX_AVAIL_KB) {
+                /* Avoid killing foreground/perceptible apps on transient I/O stalls. */
+                is_critical = false;
+            }
+            if (!is_critical && avail_kb >= PSI_MEDIUM_MAX_AVAIL_KB) {
+                if (debug_process_killing) {
+                    ALOGI("Ignore PSI pressure (MemAvailable=%" PRId64 "kB)", avail_kb);
+                }
                 return;
             }
         }
@@ -755,12 +793,12 @@ static void mp_event_common(bool is_critical) {
     }
 }
 
-static void mp_event(uint32_t events __unused) {
-    mp_event_common(false);
+static void mp_event(uint32_t events) {
+    mp_event_common(false, events);
 }
 
-static void mp_event_critical(uint32_t events __unused) {
-    mp_event_common(true);
+static void mp_event_critical(uint32_t events) {
+    mp_event_common(true, events);
 }
 
 static int init_mp_common(char *levelstr, void *event_handler, bool is_critical)
@@ -836,7 +874,7 @@ static int init_psi_common(const char *trigger, void *event_handler, bool is_cri
         return -1;
     }
 
-    if (write(fd, trigger, strlen(trigger)) < 0) {
+    if (write(fd, trigger, strlen(trigger) + 1) < 0) {
         ALOGI("PSI trigger '%s' write failed (errno=%d)", trigger, errno);
         close(fd);
         return -1;
