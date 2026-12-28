@@ -59,6 +59,9 @@ namespace init {
 
 static std::string ComputeContextFromExecutable(std::string& service_name,
                                                 const std::string& service_path) {
+    if (is_selinux_enabled() <= 0) {
+        return "u:r:unconfined:s0";
+    }
     std::string computed_context;
 
     char* raw_con = nullptr;
