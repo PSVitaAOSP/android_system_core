@@ -338,7 +338,7 @@ static void set_timerslack_ns(int tid, unsigned long slack) {
         int fd = open(buf, O_WRONLY | O_CLOEXEC);
         if (fd != -1) {
             int len = snprintf(buf, sizeof(buf), "%lu", slack);
-            if (write(fd, buf, len) != len) {
+            if (write(fd, buf, len) != len && errno != EPERM && errno != EACCES) {
                 SLOGE("set_timerslack_ns write failed: %s\n", strerror(errno));
             }
             close(fd);

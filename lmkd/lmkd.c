@@ -741,7 +741,7 @@ static void mp_event_common(bool is_critical, uint32_t events) {
                 return;
             }
         }
-        struct timespec now;
+        struct timespec now = {0, 0};
         struct timespec *last_ts =
             is_critical ? &last_psi_critical_kill_ts : &last_psi_medium_kill_ts;
         long cooldown_ms = is_critical ? PSI_CRITICAL_COOLDOWN_MS : PSI_MEDIUM_COOLDOWN_MS;
