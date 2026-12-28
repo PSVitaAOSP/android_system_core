@@ -336,6 +336,17 @@ static bool check_caller_access_to_node(struct fuse* fuse,
     return check_caller_access_to_name(fuse, hdr, node->parent, node->name, mode);
 }
 
+__attribute__((no_sanitize("integer")))
+static inline uint32_t hash_node_name(const char *name, size_t namelen)
+{
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < namelen; i++) {
+        hash ^= static_cast<unsigned char>(name[i]);
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
 struct node *create_node_locked(struct fuse* fuse,
         struct node *parent, const char *name, const char* actual_name)
 {
@@ -369,6 +380,7 @@ struct node *create_node_locked(struct fuse* fuse,
         memcpy(node->actual_name, actual_name, namelen + 1);
     }
     node->namelen = namelen;
+    node->name_hash = hash_node_name(name, namelen);
     node->nid = ptr_to_id(node);
     node->ino = fuse->global->inode_ctr++;
     node->gen = fuse->global->next_generation++;
@@ -419,6 +431,7 @@ static int rename_node_locked(struct node *node, const char *name,
     }
     memcpy(node->name, name, namelen + 1);
     node->namelen = namelen;
+    node->name_hash = hash_node_name(name, namelen);
     return 0;
 }
 
@@ -443,12 +456,15 @@ static struct node* lookup_node_and_path_by_id_locked(struct fuse* fuse, __u64 n
 
 static struct node *lookup_child_by_name_locked(struct node *node, const char *name)
 {
+    size_t namelen = strlen(name);
+    uint32_t hash = hash_node_name(name, namelen);
     for (node = node->child; node; node = node->next) {
         /* use exact string comparison, nodes that differ by case
          * must be considered distinct even if they refer to the same
          * underlying file as otherwise operations such as "mv x x"
          * will not work because the source and target nodes are the same. */
-        if (!strcmp(name, node->name) && !node->deleted) {
+        if (!node->deleted && node->namelen == namelen && node->name_hash == hash &&
+            !memcmp(name, node->name, namelen)) {
             return node;
         }
     }

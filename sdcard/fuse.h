@@ -122,6 +122,7 @@ struct node {
     struct node *parent;        /* containing directory */
 
     size_t namelen;
+    uint32_t name_hash;
     char *name;
     /* If non-null, this is the real name of the file in the underlying storage.
      * This may differ from the field "name" only by case.
