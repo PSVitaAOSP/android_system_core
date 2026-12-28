@@ -49,11 +49,13 @@
 #define MEMPRESSURE_WATCH_CRITICAL_LEVEL "critical"
 #define PSI_MEMORY_PATH "/proc/pressure/memory"
 #define PSI_MEDIUM_TRIGGER "some 200000 1000000"
-#define PSI_CRITICAL_TRIGGER "full 700000 1000000"
+#define PSI_CRITICAL_TRIGGER "full 400000 1000000"
 #define PSI_MEDIUM_COOLDOWN_MS 500
-#define PSI_CRITICAL_COOLDOWN_MS 500
+#define PSI_CRITICAL_COOLDOWN_MS 200
 #define PSI_MEDIUM_MAX_AVAIL_KB (120 * 1024)
 #define PSI_CRITICAL_MAX_AVAIL_KB (64 * 1024)
+#define PSI_CRITICAL_SWAP_FREE_KB (16 * 1024)
+#define PSI_CRITICAL_SWAP_AVAIL_KB (96 * 1024)
 #define ZONEINFO_PATH "/proc/zoneinfo"
 #define LINE_MAX 128
 
@@ -80,7 +82,8 @@ enum lmk_cmd {
 static int use_inkernel_interface = 1;
 static bool has_inkernel_module;
 static bool use_psi;
-static struct timespec last_psi_kill_ts;
+static struct timespec last_psi_medium_kill_ts;
+static struct timespec last_psi_critical_kill_ts;
 
 /* memory pressure level medium event */
 static int mpevfd[2];
@@ -689,23 +692,24 @@ static int64_t get_memory_usage(const char* path) {
     return mem_usage;
 }
 
-static int64_t get_mem_available_kb(void) {
+static void get_meminfo_kb(int64_t *avail_kb, int64_t *swap_free_kb) {
     char buf[1024];
+    *avail_kb = -1;
+    *swap_free_kb = -1;
     int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
     if (fd < 0)
-        return -1;
+        return;
     ssize_t n = read_all(fd, buf, sizeof(buf) - 1);
     close(fd);
     if (n <= 0)
-        return -1;
+        return;
     buf[n] = '\0';
     const char *p = strstr(buf, "MemAvailable:");
-    if (!p)
-        return -1;
-    int64_t kb = -1;
-    if (sscanf(p, "MemAvailable: %" SCNd64 " kB", &kb) != 1)
-        return -1;
-    return kb;
+    if (p)
+        sscanf(p, "MemAvailable: %" SCNd64 " kB", avail_kb);
+    p = strstr(buf, "SwapFree:");
+    if (p)
+        sscanf(p, "SwapFree: %" SCNd64 " kB", swap_free_kb);
 }
 
 static void mp_event_common(bool is_critical, uint32_t events) {
@@ -718,30 +722,38 @@ static void mp_event_common(bool is_critical, uint32_t events) {
     if (use_psi) {
         if (!(events & EPOLLPRI))
             return;
-        struct timespec now;
-        long cooldown_ms = is_critical ? PSI_CRITICAL_COOLDOWN_MS : PSI_MEDIUM_COOLDOWN_MS;
-        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0 && last_psi_kill_ts.tv_sec != 0) {
-            long long elapsed_ms = (long long)(now.tv_sec - last_psi_kill_ts.tv_sec) * 1000LL +
-                                   (now.tv_nsec - last_psi_kill_ts.tv_nsec) / 1000000LL;
-            if (elapsed_ms >= 0 && elapsed_ms < cooldown_ms) {
-                return;
-            }
-        }
-        int64_t avail_kb = get_mem_available_kb();
+        int64_t avail_kb, swap_free_kb;
+        get_meminfo_kb(&avail_kb, &swap_free_kb);
         if (avail_kb >= 0) {
-            if (is_critical && avail_kb >= PSI_CRITICAL_MAX_AVAIL_KB) {
+            bool mem_critical =
+                (avail_kb < PSI_CRITICAL_MAX_AVAIL_KB) ||
+                (swap_free_kb >= 0 && swap_free_kb < PSI_CRITICAL_SWAP_FREE_KB &&
+                 avail_kb < PSI_CRITICAL_SWAP_AVAIL_KB);
+            if (is_critical && !mem_critical) {
                 /* Avoid killing foreground/perceptible apps on transient I/O stalls. */
                 is_critical = false;
             }
             if (!is_critical && avail_kb >= PSI_MEDIUM_MAX_AVAIL_KB) {
                 if (debug_process_killing) {
-                    ALOGI("Ignore PSI pressure (MemAvailable=%" PRId64 "kB)", avail_kb);
+                    ALOGI("Ignore PSI pressure (MemAvailable=%" PRId64 "kB SwapFree=%" PRId64 "kB)",
+                          avail_kb, swap_free_kb);
                 }
                 return;
             }
         }
+        struct timespec now;
+        struct timespec *last_ts =
+            is_critical ? &last_psi_critical_kill_ts : &last_psi_medium_kill_ts;
+        long cooldown_ms = is_critical ? PSI_CRITICAL_COOLDOWN_MS : PSI_MEDIUM_COOLDOWN_MS;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0 && last_ts->tv_sec != 0) {
+            long long elapsed_ms = (long long)(now.tv_sec - last_ts->tv_sec) * 1000LL +
+                                   (now.tv_nsec - last_ts->tv_nsec) / 1000000LL;
+            if (elapsed_ms >= 0 && elapsed_ms < cooldown_ms) {
+                return;
+            }
+        }
         if (find_and_kill_process(is_critical) > 0) {
-            last_psi_kill_ts = now;
+            *last_ts = now;
         } else if (debug_process_killing) {
             ALOGI("Nothing to kill (PSI %s)", is_critical ? "critical" : "medium");
         }
