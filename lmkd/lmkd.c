@@ -18,6 +18,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <sched.h>
 #include <signal.h>
@@ -46,6 +47,11 @@
 #define MEMCG_MEMORYSW_USAGE "/dev/memcg/memory.memsw.usage_in_bytes"
 #define MEMPRESSURE_WATCH_MEDIUM_LEVEL "medium"
 #define MEMPRESSURE_WATCH_CRITICAL_LEVEL "critical"
+#define PSI_MEMORY_PATH "/proc/pressure/memory"
+#define PSI_MEDIUM_TRIGGER "some 70000 1000000"
+#define PSI_CRITICAL_TRIGGER "full 70000 1000000"
+#define PSI_MEDIUM_COOLDOWN_MS 250
+#define PSI_CRITICAL_COOLDOWN_MS 100
 #define ZONEINFO_PATH "/proc/zoneinfo"
 #define LINE_MAX 128
 
@@ -71,6 +77,8 @@ enum lmk_cmd {
 /* default to old in-kernel interface if no memory pressure events */
 static int use_inkernel_interface = 1;
 static bool has_inkernel_module;
+static bool use_psi;
+static struct timespec last_psi_kill_ts;
 
 /* memory pressure level medium event */
 static int mpevfd[2];
@@ -552,6 +560,7 @@ static int proc_get_size(int pid) {
         close(fd);
         return -1;
     }
+    line[ret] = '\0';
 
     sscanf(line, "%d %d ", &total, &rss);
     close(fd);
@@ -574,6 +583,7 @@ static char *proc_get_name(int pid) {
     if (ret < 0) {
         return NULL;
     }
+    line[ret] = '\0';
 
     cp = strchr(line, ' ');
     if (cp)
@@ -615,7 +625,7 @@ static int kill_one_process(struct proc* procp, int min_score_adj, bool is_criti
     pid_remove(pid);
 
     if (r) {
-        ALOGE("kill(%d): errno=%d", procp->pid, errno);
+        ALOGE("kill(%d): errno=%d", pid, errno);
         return -1;
     } else {
         return tasksize;
@@ -652,7 +662,7 @@ retry:
 
 static int64_t get_memory_usage(const char* path) {
     int ret;
-    int64_t mem_usage;
+    int64_t mem_usage = 0;
     char buf[32];
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd == -1) {
@@ -666,6 +676,7 @@ static int64_t get_memory_usage(const char* path) {
         ALOGE("%s error: errno=%d", path, errno);
         return -1;
     }
+    buf[ret] = '\0';
     sscanf(buf, "%" SCNd64, &mem_usage);
     if (mem_usage == 0) {
         ALOGE("No memory!");
@@ -680,6 +691,24 @@ static void mp_event_common(bool is_critical) {
     int index = is_critical ? CRITICAL_INDEX : MEDIUM_INDEX;
     int64_t mem_usage, memsw_usage;
     int64_t mem_pressure;
+
+    if (use_psi) {
+        struct timespec now;
+        long cooldown_ms = is_critical ? PSI_CRITICAL_COOLDOWN_MS : PSI_MEDIUM_COOLDOWN_MS;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0 && last_psi_kill_ts.tv_sec != 0) {
+            long long elapsed_ms = (long long)(now.tv_sec - last_psi_kill_ts.tv_sec) * 1000LL +
+                                   (now.tv_nsec - last_psi_kill_ts.tv_nsec) / 1000000LL;
+            if (elapsed_ms >= 0 && elapsed_ms < cooldown_ms) {
+                return;
+            }
+        }
+        if (find_and_kill_process(is_critical) > 0) {
+            last_psi_kill_ts = now;
+        } else if (debug_process_killing) {
+            ALOGI("Nothing to kill (PSI %s)", is_critical ? "critical" : "medium");
+        }
+        return;
+    }
 
     ret = read(mpevfd[index], &evcount, sizeof(evcount));
     if (ret < 0)
@@ -796,6 +825,51 @@ err_open_mpfd:
     return -1;
 }
 
+static int init_psi_common(const char *trigger, void *event_handler, bool is_critical) {
+    int fd;
+    struct epoll_event epev;
+    int mpevfd_index = is_critical ? CRITICAL_INDEX : MEDIUM_INDEX;
+
+    fd = open(PSI_MEMORY_PATH, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        ALOGI("No kernel PSI %s support (errno=%d)", PSI_MEMORY_PATH, errno);
+        return -1;
+    }
+
+    if (write(fd, trigger, strlen(trigger)) < 0) {
+        ALOGI("PSI trigger '%s' write failed (errno=%d)", trigger, errno);
+        close(fd);
+        return -1;
+    }
+
+    epev.events = EPOLLPRI;
+    epev.data.ptr = event_handler;
+    if (epoll_ctl(epollfd, EPOLL_CTL_ADD, fd, &epev) == -1) {
+        ALOGE("epoll_ctl for PSI '%s' failed (errno=%d)", trigger, errno);
+        close(fd);
+        return -1;
+    }
+
+    maxevents++;
+    mpevfd[mpevfd_index] = fd;
+    return 0;
+}
+
+static int init_psi_monitors(void) {
+    if (init_psi_common(PSI_MEDIUM_TRIGGER, (void *)&mp_event, false) != 0)
+        return -1;
+    if (init_psi_common(PSI_CRITICAL_TRIGGER, (void *)&mp_event_critical, true) != 0) {
+        epoll_ctl(epollfd, EPOLL_CTL_DEL, mpevfd[MEDIUM_INDEX], NULL);
+        close(mpevfd[MEDIUM_INDEX]);
+        mpevfd[MEDIUM_INDEX] = -1;
+        maxevents--;
+        return -1;
+    }
+    ALOGI("Using PSI memory pressure monitors (%s / %s)",
+          PSI_MEDIUM_TRIGGER, PSI_CRITICAL_TRIGGER);
+    return 0;
+}
+
 static int init_mp_medium()
 {
     return init_mp_common(MEMPRESSURE_WATCH_MEDIUM_LEVEL, (void *)&mp_event, false);
@@ -847,11 +921,15 @@ static int init(void) {
 
     if (use_inkernel_interface) {
         ALOGI("Using in-kernel low memory killer interface");
+    } else if (init_psi_monitors() == 0) {
+        use_psi = true;
     } else {
         ret = init_mp_medium();
         ret |= init_mp_critical();
-        if (ret)
+        if (ret) {
             ALOGE("Kernel does not support memory pressure events or in-kernel low memory killer");
+            return -1;
+        }
     }
 
     for (i = 0; i <= ADJTOSLOT(OOM_SCORE_ADJ_MAX); i++) {

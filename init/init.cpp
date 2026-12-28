@@ -931,6 +931,10 @@ static void selinux_initialize(bool in_kernel_domain) {
 // files on ramdisk need to have their security context restored to the proper
 // value. This must happen before /dev is populated by ueventd.
 static void selinux_restore_context() {
+    if (security_getenforce() != 1) {
+        LOG(INFO) << "SELinux permissive: skipping initial restorecon walks";
+        return;
+    }
     LOG(INFO) << "Running restorecon...";
     selinux_android_restorecon("/dev", 0);
     selinux_android_restorecon("/dev/kmsg", 0);
